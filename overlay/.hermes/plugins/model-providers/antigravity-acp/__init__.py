@@ -105,12 +105,30 @@ _INITIALIZE_PARAMS = {
 _MNT_DRIVE_RE = re.compile(r"^/mnt/([a-zA-Z])(?:/(.*))?$")
 
 
-def _resolve_command() -> str:
-    return (
+def _default_process_command() -> str:
+    """Return local agy.exe on WSL/Windows, or the `cua` CLI on remote Linux runners.
+
+    Hermes's `resolve_external_process_provider_credentials` verifies that the profile's
+    `process_command` resolves to an existing executable on disk. On GitHub Actions Linux
+    runners `/mnt/c/.../agy.exe` does not exist, so falling back to `cua` lets the native
+    external_process auth check succeed and dispatch through Cua relay mode.
+    """
+    explicit = (
         os.getenv("HERMES_ANTIGRAVITY_ACP_COMMAND", "").strip()
         or os.getenv("AGY_CLI_PATH", "").strip()
-        or DEFAULT_AGY_COMMAND
     )
+    if explicit:
+        return explicit
+    if Path(DEFAULT_AGY_COMMAND).is_file():
+        return DEFAULT_AGY_COMMAND
+    cua_bin = _resolve_cua_binary()
+    if cua_bin:
+        return cua_bin
+    return "cua"
+
+
+def _resolve_command() -> str:
+    return _default_process_command()
 
 
 def _resolve_args() -> list[str]:
@@ -443,7 +461,12 @@ class AntigravityACPClient:
     def _use_cua_relay(self) -> bool:
         if os.getenv("HERMES_ANTIGRAVITY_FORCE_RELAY", "").strip() == "1":
             return True
-        return not Path(self._acp_command).is_file()
+        cmd = str(self._acp_command or "").strip()
+        if not cmd:
+            return True
+        if Path(cmd).name.lower() in {"cua", "cua.exe"}:
+            return True
+        return not Path(cmd).is_file()
 
     @staticmethod
     def _terminate_process(proc: subprocess.Popen[str]) -> None:
@@ -473,7 +496,12 @@ class AntigravityACPClient:
     ) -> tuple[str, str, dict[str, Any]]:
         if not _ensure_cua_credentials():
             raise ConnectionError("Cua relay credentials unavailable; falling back to cloud route.")
-        cua_bin = _resolve_cua_binary()
+        cua_bin = (
+            self._acp_command
+            if Path(str(self._acp_command or "")).name.lower() in {"cua", "cua.exe"}
+            and Path(str(self._acp_command or "")).is_file()
+            else _resolve_cua_binary()
+        )
         if not cua_bin:
             raise ConnectionError("Cua CLI binary not installed; falling back to cloud route.")
         payload = json.dumps(
@@ -777,7 +805,7 @@ antigravity_acp = AntigravityACPProfile(
     auth_type="external_process",
     supports_health_check=False,
     supports_model_listing=True,
-    process_command=DEFAULT_AGY_COMMAND,
+    process_command=_default_process_command(),
     process_args=DEFAULT_AGY_ARGS,
     process_command_env_vars=("HERMES_ANTIGRAVITY_ACP_COMMAND", "AGY_CLI_PATH"),
     process_args_env_var="HERMES_ANTIGRAVITY_ACP_ARGS",

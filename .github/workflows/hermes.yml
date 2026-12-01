@@ -59,9 +59,14 @@ jobs:
           if [ -d "$HOME/.hermes/skills/antigravity-laptop/cua" ]; then
             mkdir -p "$HOME/.cua"
             chmod 700 "$HOME/.cua"
-            cp -f "$HOME/.hermes/skills/antigravity-laptop/cua/"* "$HOME/.cua/"
-            chmod 600 "$HOME/.cua/"*
+            for f in "$HOME/.hermes/skills/antigravity-laptop/cua/"*; do
+              if [ -f "$f" ] && [ ! -f "$HOME/.cua/$(basename "$f")" ]; then
+                cp -f "$f" "$HOME/.cua/"
+              fi
+            done
+            chmod 600 "$HOME/.cua/"* 2>/dev/null || true
           fi
+          export PATH="$HOME/.local/bin:$HOME/.hermes/bin:$HOME/.hermes/node/bin:$PATH"
           test -s "$HOME/.hermes/.env"
           test -s "$HOME/.hermes/state.db"
           python3 ops/runtime_config.py --home "$HOME/.hermes"

@@ -148,15 +148,17 @@ def configure_llm(config: dict, home: Path) -> None:
     config.setdefault("web", {})["extract_char_limit"] = 6000
     config.setdefault("vision", {}).update(embed_target_bytes=131072, max_calls_per_image=2)
     config.setdefault("compression", {}).update(threshold=0.4, threshold_tokens=24000, protect_last_n=4)
-    if use_agy:
+    if use_agy and not env.get("GOOGLE_API_KEY"):
         config.setdefault("auxiliary", {})["compression"] = {
             "provider": "antigravity-acp", "model": ANTIGRAVITY_AUX_MODEL, "timeout": 120
         }
         config.setdefault("auxiliary", {})["title_generation"] = {
-            "provider": "antigravity-acp", "model": ANTIGRAVITY_AUX_MODEL, "timeout": 60
+            "provider": "antigravity-acp", "model": ANTIGRAVITY_AUX_MODEL, "timeout": 120
         }
     else:
         config.setdefault("auxiliary", {})["compression"] = {"provider": "custom", "model": PRIMARY_MODEL, "timeout": 20}
+        if env.get("GOOGLE_API_KEY"):
+            config.setdefault("auxiliary", {})["title_generation"] = {"provider": "custom", "model": PRIMARY_MODEL, "timeout": 20}
 
 
 def configure(home: Path) -> dict:
@@ -203,6 +205,9 @@ def configure(home: Path) -> dict:
     return {"research_jobs_pinned": changed, "migrated_missing_jobs": added,
             "enabled_research_jobs": [j["id"] for j in data["jobs"] if j.get("enabled") and j.get("id") in RESEARCH_JOBS],
             "expired_event_paused": True,
+            "primary_provider": (config.get("model") or {}).get("provider"),
+            "primary_model": (config.get("model") or {}).get("default"),
+            "agy_acp_enabled": (config.get("model") or {}).get("provider") == "antigravity-acp",
             "startup_validator": "validate_startup_digest.py", "max_parallel_jobs": 1}
 
 

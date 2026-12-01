@@ -86,9 +86,31 @@ class AntigravityACPTests(unittest.TestCase):
             self.assertEqual(config["providers"]["antigravity-acp"]["request_timeout_seconds"], 300)
             self.assertEqual(config["providers"]["custom"]["request_timeout_seconds"], 20)
             self.assertEqual(config["agent"]["local_stream_stale_timeout"], 300)
-            self.assertEqual(config["auxiliary"]["compression"]["provider"], "antigravity-acp")
-            self.assertEqual(config["auxiliary"]["compression"]["model"], "gemini-4-neon-low")
+            self.assertEqual(config["auxiliary"]["compression"]["provider"], "custom")
+            self.assertEqual(config["auxiliary"]["compression"]["model"], "gemini-3.5-flash-lite")
+            self.assertEqual(config["auxiliary"]["title_generation"]["provider"], "custom")
             self.assertNotIn("synthetic", json.dumps(config))
+
+            # Without GOOGLE_API_KEY, auxiliary routes fall back to antigravity-acp low-effort model.
+            (home / ".env").write_text("")
+            config_no_google = {"model": {"provider": "custom", "default": "gemini-3.5-flash-lite"}}
+            configure_llm(config_no_google, home)
+            self.assertEqual(config_no_google["model"]["provider"], "antigravity-acp")
+            self.assertEqual(config_no_google["auxiliary"]["compression"]["provider"], "antigravity-acp")
+            self.assertEqual(config_no_google["auxiliary"]["compression"]["model"], "gemini-4-neon-low")
+            self.assertEqual(config_no_google["auxiliary"]["title_generation"]["provider"], "antigravity-acp")
+
+    def test_plugin_resolves_cua_as_external_process_on_cloud_linux_without_agy_exe(self):
+        mod, _, _ = _load_antigravity_plugin()
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch.object(mod, "DEFAULT_AGY_COMMAND", "/nonexistent/agy.exe"),
+            patch.object(mod, "_resolve_cua_binary", return_value="/home/runner/.local/bin/cua"),
+        ):
+            cmd = mod._default_process_command()
+            self.assertEqual(cmd, "/home/runner/.local/bin/cua")
+            client = mod.AntigravityACPClient(acp_command=cmd, acp_cwd="/tmp")
+            self.assertTrue(client._use_cua_relay())
 
     def test_plugin_cua_relay_roundtrip_and_marker_extraction(self):
         mod, registered, bridge = _load_antigravity_plugin()
