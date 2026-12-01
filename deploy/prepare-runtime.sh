@@ -29,6 +29,11 @@ timeout --kill-after=15s 300s npm install -g 9router@0.5.112
 if ! timeout --kill-after=15s 180s npm install -g @llmtrim/cli@0.13.4; then
   echo 'Optional llmtrim install failed; gateway operation can continue'
 fi
-if ! timeout --kill-after=15s 180s uv tool install https://github.com/Panniantong/Agent-Reach/archive/47898829204ad27521d8a1719e3aeca3b8a3e0ca.zip; then
+if ! timeout --kill-after=15s 180s uv tool install https://github.com/Panniantong/Agent-Reach/archive/47898829204ad27521d8a3e0ca.zip; then
   echo 'Optional Agent Reach install failed; built-in web tools remain available'
+fi
+if ! command -v cua >/dev/null 2>&1; then
+  if ! timeout --kill-after=15s 180s bash -c 'curl -fsSL https://cua.ai/install.sh | sh -s -- --cli-only --yes --no-onboarding'; then
+    echo 'Optional Cua CLI install failed; cloud fallback routes remain available'
+  fi
 fi

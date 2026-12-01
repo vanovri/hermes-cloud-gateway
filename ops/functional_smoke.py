@@ -30,8 +30,8 @@ def probe(home):
                 counts[table] = db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
     result = run_process(['hermes', 'chat', '-q',
         f'Recovery connectivity test. Reply with exactly {MARKER}. Do not use tools or change any files.',
-        '--quiet', '--max-turns', '1', '--run-budget', '90', '--toolsets', 'no_mcp'],
-        text=True, timeout=150, check=True)
+        '--quiet', '--max-turns', '1', '--run-budget', '120', '--toolsets', 'no_mcp'],
+        text=True, timeout=180, check=True)
     if MARKER not in result.stdout:
         raise RuntimeError('Model did not return the recovery marker')
     env = {}

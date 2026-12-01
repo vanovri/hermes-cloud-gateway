@@ -1,0 +1,5 @@
+name: antigravity-acp-provider
+kind: model-provider
+version: 1.1.0
+description: Antigravity CLI via ACP subprocess or Cua laptop relay (Gemini 4 Neon XHigh & more)
+author: Ardhya Local

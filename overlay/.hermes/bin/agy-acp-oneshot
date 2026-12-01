@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Stateless oneshot Antigravity CLI (agy.exe acp) bridge for Cua-relayed Cloud Hermes.
+
+Reads a JSON (or --gz-b64) request from stdin:
+    {"model": "gemini-4-neon-xhigh", "prompt": "...", "timeout": 300}
+Spawns the logged-in local Windows `agy.exe acp --disable-telemetry` with
+`cwd=/mnt/c/Users/ardhy` (preserving Windows Credential Manager keyring access)
+and prints one marker-prefixed JSON line:
+    __AGY_ACP_RESULT__:{...}
+
+Uses only Python 3 stdlib so startup overhead is minimal and no secrets are read
+or printed.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import glob
+import gzip
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+RESULT_MARKER = "__AGY_ACP_RESULT__:"
+DEFAULT_AGY_COMMAND = "/mnt/c/Users/ardhy/AppData/Local/agy/bin/agy.exe"
+DEFAULT_AGY_ARGS: tuple[str, ...] = ("acp", "--disable-telemetry")
+DEFAULT_AGY_MODEL = "gemini-4-neon-xhigh"
+DEFAULT_SPAWN_CWD = "/mnt/c/Users/ardhy"
+DEFAULT_ACP_CWD = r"C:\Users\ardhy"
+
+_MODEL_ALIASES: dict[str, str] = {
+    "gemini-4-neon-extra-high": "gemini-4-neon-xhigh",
+    "gemini-4-neon-extra": "gemini-4-neon-xhigh",
+    "gemini-4-hydrogen-extra-high": "gemini-4-hydrogen-xhigh",
+    "antigravity-acp": DEFAULT_AGY_MODEL,
+    "antigravity": DEFAULT_AGY_MODEL,
+    "agy": DEFAULT_AGY_MODEL,
+}
+
+_INITIALIZE_PARAMS = {
+    "protocolVersion": 1,
+    "clientCapabilities": {},
+    "clientInfo": {"name": "hermes-agent", "title": "Hermes Agent", "version": "1.0.0"},
+}
+
+
+def _ensure_wsl_interop() -> None:
+    """Restore WSL_INTEROP socket without touching stdin so .exe invocation works over Cua."""
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            ["sudo", "-n", "/usr/local/sbin/ensure-wsl-interop"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    cur = os.environ.get("WSL_INTEROP", "")
+    if cur and os.path.exists(cur):
+        return
+    socks = sorted(glob.glob("/run/WSL/*_interop"), key=lambda p: os.path.getmtime(p), reverse=True)
+    for sock in socks:
+        if os.path.exists(sock):
+            os.environ["WSL_INTEROP"] = sock
+            return
+
+
+def _available_model_ids(session: dict[str, Any]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for entry in (session.get("models") or {}).get("availableModels") or []:
+        if isinstance(entry, dict):
+            mid = str(entry.get("modelId") or "").strip()
+            if mid and mid not in seen:
+                seen.add(mid)
+                result.append(mid)
+    if result:
+        return result
+    for opt in session.get("configOptions") or []:
+        if isinstance(opt, dict) and "model" in (opt.get("category"), opt.get("id")):
+            for item in opt.get("options") or []:
+                if isinstance(item, dict):
+                    val = str(item.get("value") or "").strip()
+                    if val and val not in seen:
+                        seen.add(val)
+                        result.append(val)
+    return result
+
+
+def _config_option(session: dict[str, Any], target: str) -> dict[str, Any] | None:
+    for opt in session.get("configOptions") or []:
+        if isinstance(opt, dict) and target in (opt.get("category"), opt.get("id")):
+            return opt
+    return None
+
+
+def _model_selection_requests(session: dict[str, Any], requested_model: str) -> list[tuple[str, dict[str, str]]]:
+    session_id = str(session.get("sessionId") or "").strip()
+    model_id = str(requested_model or "").strip()
+    if not session_id or not model_id:
+        return []
+    model_id = _MODEL_ALIASES.get(model_id.lower(), model_id)
+    if "/" in model_id:
+        model_id = model_id.rsplit("/", 1)[-1]
+
+    available = _available_model_ids(session)
+    if model_id in available:
+        return [("session/set_model", {"sessionId": session_id, "modelId": model_id})]
+
+    model_opt = _config_option(session, "model")
+    if model_opt:
+        valid_bases = {
+            str(item.get("value") or "").strip()
+            for item in (model_opt.get("options") or [])
+            if isinstance(item, dict)
+        }
+        if model_id in valid_bases:
+            return [
+                (
+                    "session/set_config_option",
+                    {"sessionId": session_id, "configId": str(model_opt.get("id") or "model"), "value": model_id},
+                )
+            ]
+        for suffix in ("xhigh", "high", "medium", "low"):
+            if model_id.endswith(f"-{suffix}"):
+                base = model_id[: -(len(suffix) + 1)]
+                if base in valid_bases:
+                    reqs = [
+                        (
+                            "session/set_config_option",
+                            {"sessionId": session_id, "configId": str(model_opt.get("id") or "model"), "value": base},
+                        )
+                    ]
+                    thought_opt = _config_option(session, "thought_level")
+                    if thought_opt:
+                        reqs.append(
+                            (
+                                "session/set_config_option",
+                                {
+                                    "sessionId": session_id,
+                                    "configId": str(thought_opt.get("id") or "thought_level"),
+                                    "value": suffix,
+                                },
+                            )
+                        )
+                    return reqs
+    return [("session/set_model", {"sessionId": session_id, "modelId": model_id})]
+
+
+def run_acp(prompt_text: str, model: str, timeout_seconds: float, list_only: bool = False) -> dict[str, Any]:
+    _ensure_wsl_interop()
+    cmd = os.environ.get("HERMES_ANTIGRAVITY_ACP_COMMAND") or os.environ.get("AGY_CLI_PATH") or DEFAULT_AGY_COMMAND
+    spawn_cwd = DEFAULT_SPAWN_CWD if os.path.isdir(DEFAULT_SPAWN_CWD) else os.getcwd()
+    proc = subprocess.Popen(
+        [cmd, *DEFAULT_AGY_ARGS],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        cwd=spawn_cwd,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    inbox: queue.Queue[dict[str, Any]] = queue.Queue()
+    stderr_tail: deque[str] = deque(maxlen=40)
+
+    def _decode(line: str) -> dict[str, Any]:
+        try:
+            return json.loads(line)
+        except Exception:
+            return {"raw": line.rstrip("\n")}
+
+    def _pump(stream: Any, sink: Any) -> None:
+        for line in stream or ():
+            sink(line)
+
+    threading.Thread(target=_pump, args=(proc.stdout, lambda line: inbox.put(_decode(line))), daemon=True).start()
+    stderr_pump = threading.Thread(
+        target=_pump, args=(proc.stderr, lambda line: stderr_tail.append(line.rstrip("\n"))), daemon=True
+    )
+    stderr_pump.start()
+    request_ids = iter(range(1, 1 << 62))
+    deadline = time.monotonic() + max(15.0, float(timeout_seconds))
+
+    def _handle_server_msg(
+        msg: dict[str, Any], text_parts: list[str] | None, reasoning_parts: list[str] | None
+    ) -> bool:
+        method = msg.get("method")
+        if not isinstance(method, str):
+            return False
+        if method == "session/update":
+            update = (msg.get("params") or {}).get("update") or {}
+            content = update.get("content") or {}
+            chunk_text = str(content.get("text") or "") if isinstance(content, dict) else ""
+            kind = str(update.get("sessionUpdate") or "").strip()
+            if chunk_text:
+                if kind == "agent_message_chunk" and text_parts is not None:
+                    text_parts.append(chunk_text)
+                elif kind == "agent_thought_chunk" and reasoning_parts is not None:
+                    reasoning_parts.append(chunk_text)
+            return True
+        mid = msg.get("id")
+        if method == "session/request_permission":
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"outcome": {"outcome": "cancelled"}}}
+        else:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {"code": -32601, "message": f"ACP client method '{method}' is disabled by Hermes bridge."},
+            }
+        proc.stdin.write(json.dumps(resp) + "\n")
+        proc.stdin.flush()
+        return True
+
+    def _request(
+        method: str,
+        params: dict[str, Any],
+        text_parts: list[str] | None = None,
+        reasoning_parts: list[str] | None = None,
+    ) -> Any:
+        rid = next(request_ids)
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
+        proc.stdin.flush()
+        while time.monotonic() < deadline and proc.poll() is None:
+            try:
+                msg = inbox.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if _handle_server_msg(msg, text_parts, reasoning_parts) or msg.get("id") != rid:
+                continue
+            if "error" in msg:
+                err = msg.get("error") or {}
+                raise RuntimeError(f"Antigravity ACP {method} failed: {err.get('message') or err}")
+            return msg.get("result")
+        if proc.poll() is not None:
+            stderr_pump.join(timeout=1.0)
+            stext = "\n".join(stderr_tail).strip()
+            raise RuntimeError(f"Antigravity ACP exited early: {stext or f'exit code {proc.returncode}'}")
+        raise TimeoutError(f"Timed out waiting for Antigravity ACP response to {method}.")
+
+    try:
+        _request("initialize", _INITIALIZE_PARAMS)
+        session = _request("session/new", {"cwd": DEFAULT_ACP_CWD, "mcpServers": []}) or {}
+        session_id = str(session.get("sessionId") or "").strip()
+        if not session_id:
+            raise RuntimeError("Antigravity ACP did not return a sessionId.")
+        if list_only:
+            return {"ok": True, "models": _available_model_ids(session)}
+        requested = str(model or DEFAULT_AGY_MODEL).strip()
+        for req_method, req_params in _model_selection_requests(session, requested):
+            with contextlib.suppress(Exception):
+                _request(req_method, req_params)
+        text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        result = _request(
+            "session/prompt",
+            {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]},
+            text_parts=text_parts,
+            reasoning_parts=reasoning_parts,
+        ) or {}
+        usage = result.get("usage") if isinstance(result, dict) else {}
+        return {
+            "ok": True,
+            "model": requested,
+            "text": "".join(text_parts),
+            "reasoning": "".join(reasoning_parts),
+            "usage": usage if isinstance(usage, dict) else {},
+        }
+    finally:
+        with contextlib.suppress(Exception):
+            proc.terminate()
+            proc.wait(timeout=2)
+        with contextlib.suppress(Exception):
+            if proc.poll() is None:
+                proc.kill()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--gz-b64", action="store_true")
+    parser.add_argument("--list-models", action="store_true")
+    parser.add_argument("--timeout", type=float, default=300.0)
+    args = parser.parse_args()
+    try:
+        if args.list_models:
+            out = run_acp("", DEFAULT_AGY_MODEL, min(args.timeout, 30.0), list_only=True)
+        else:
+            raw = sys.stdin.buffer.read()
+            if args.gz_b64:
+                raw = gzip.decompress(base64.b64decode(raw.strip()))
+            payload = json.loads(raw.decode("utf-8"))
+            out = run_acp(
+                str(payload.get("prompt") or ""),
+                str(payload.get("model") or DEFAULT_AGY_MODEL),
+                float(payload.get("timeout") or args.timeout),
+            )
+        sys.stdout.write("\n" + RESULT_MARKER + json.dumps(out, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        return 0
+    except Exception as exc:
+        err = {"ok": False, "error_type": type(exc).__name__, "error": str(exc)}
+        sys.stdout.write("\n" + RESULT_MARKER + json.dumps(err, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

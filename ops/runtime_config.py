@@ -18,6 +18,11 @@ FALLBACK_MODEL = "gemini-3.5-flash"
 COPILOT_FALLBACK_MODEL = "gpt-4.1"
 COPILOT_PLUGIN = Path("plugins/github-copilot")
 OPENROUTER_FALLBACK_MODEL = "openrouter/free"
+ANTIGRAVITY_PLUGIN = Path("plugins/model-providers/antigravity-acp")
+ANTIGRAVITY_BASE_URL = "acp://antigravity"
+ANTIGRAVITY_PRIMARY_MODEL = "gemini-4-neon-xhigh"
+ANTIGRAVITY_AUX_MODEL = "gemini-4-neon-low"
+ANTIGRAVITY_LOCAL_EXE = Path("/mnt/c/Users/ardhy/AppData/Local/agy/bin/agy.exe")
 JOB_TEMPLATES = {
     "ee5cdd1455a1": ("ENVIID weekly brief", "0 9 * * 1", "Rangkum perkembangan mingguan biochar, carbon removal, peluang dan langkah praktis yang relevan untuk ENVIID tongkol jagung Lampung. Gunakan sumber resmi dan tanggal akses. Jangan mengarang revenue, pelanggan, produksi, sertifikasi, pendanaan, atau hasil aplikasi ENVIID."),
     "decb1f7e8447": ("Draft LinkedIn mingguan", "17 19 * * 0", "Siapkan satu draf LinkedIn berbahasa Indonesia yang ringkas tentang pembelajaran engineering atau climate-tech. Pisahkan draf dari publikasi. Jangan mengarang pengalaman, sertifikat, metrik dampak, atau hasil kerja pribadi Ardhya. Jika fakta pribadi belum terbukti, gunakan pembahasan edukasi umum dengan sumber resmi."),
@@ -61,6 +66,21 @@ def atomic_write(path: Path, text: str) -> None:
     atomic_text(path, text)
 
 
+def _antigravity_acp_ready(config: dict, home: Path) -> bool:
+    if not (home / ANTIGRAVITY_PLUGIN / "plugin.yaml").is_file():
+        return False
+    disabled = (config.get("plugins") or {}).get("disabled") or []
+    if "antigravity-acp" in disabled or "antigravity-acp-provider" in disabled:
+        return False
+    if os.environ.get("HERMES_ANTIGRAVITY_ACP_ENABLE", "").strip() == "1":
+        return True
+    return (
+        (home.parent / ".cua" / "credentials.json").is_file()
+        or (home / "skills" / "antigravity-laptop" / "cua" / "credentials.json").is_file()
+        or ANTIGRAVITY_LOCAL_EXE.is_file()
+    )
+
+
 def configure_llm(config: dict, home: Path) -> None:
     env = {}
     path = home / ".env"
@@ -71,18 +91,38 @@ def configure_llm(config: dict, home: Path) -> None:
                 env[key.strip()] = value.strip().strip("\"'")
     credential_names = ("GOOGLE_API_KEY", "COPILOT_GITHUB_TOKEN", "OPENROUTER_API_KEY")
     env.update({key: os.environ[key] for key in credential_names if os.environ.get(key)})
-    if not env.get("GOOGLE_API_KEY"):
+    use_agy = _antigravity_acp_ready(config, home)
+    if not use_agy and not env.get("GOOGLE_API_KEY"):
         if env.get("OPENROUTER_API_KEY"):
             raise ValueError("GOOGLE_API_KEY is required for the production primary route")
         return
-    # Explicit endpoint + key_env are the pinned core's bare-custom primary schema.
-    config["model"] = {"provider": "custom", "default": PRIMARY_MODEL,
-                       "base_url": GOOGLE_BASE_URL, "key_env": "GOOGLE_API_KEY",
-                       "api_mode": "chat_completions",
-                       "context_length": 131072, "max_tokens": 4096}
-    fallbacks = [{"provider": "custom", "model": FALLBACK_MODEL,
-                  "base_url": GOOGLE_BASE_URL, "key_env": "GOOGLE_API_KEY",
-                  "api_mode": "chat_completions", "supports_vision": True}]
+
+    fallbacks = []
+    if use_agy:
+        config["model"] = {
+            "provider": "antigravity-acp",
+            "default": ANTIGRAVITY_PRIMARY_MODEL,
+            "base_url": ANTIGRAVITY_BASE_URL,
+            "api_mode": "chat_completions",
+            "context_length": 1048576,
+        }
+        if env.get("GOOGLE_API_KEY"):
+            fallbacks.append({"provider": "custom", "model": PRIMARY_MODEL,
+                              "base_url": GOOGLE_BASE_URL, "key_env": "GOOGLE_API_KEY",
+                              "api_mode": "chat_completions", "supports_vision": True})
+            fallbacks.append({"provider": "custom", "model": FALLBACK_MODEL,
+                              "base_url": GOOGLE_BASE_URL, "key_env": "GOOGLE_API_KEY",
+                              "api_mode": "chat_completions", "supports_vision": True})
+    else:
+        # Explicit endpoint + key_env are the pinned core's bare-custom primary schema.
+        config["model"] = {"provider": "custom", "default": PRIMARY_MODEL,
+                           "base_url": GOOGLE_BASE_URL, "key_env": "GOOGLE_API_KEY",
+                           "api_mode": "chat_completions",
+                           "context_length": 131072, "max_tokens": 4096}
+        fallbacks.append({"provider": "custom", "model": FALLBACK_MODEL,
+                          "base_url": GOOGLE_BASE_URL, "key_env": "GOOGLE_API_KEY",
+                          "api_mode": "chat_completions", "supports_vision": True})
+
     if (env.get("COPILOT_GITHUB_TOKEN") and (home / COPILOT_PLUGIN / "plugin.yaml").is_file()
             and "github-copilot" not in (config.get("plugins") or {}).get("disabled", [])):
         # Let the native Copilot client exchange the GitHub credential for a renewable token.
@@ -95,13 +135,28 @@ def configure_llm(config: dict, home: Path) -> None:
     config.pop("fallback_model", None)
     config.setdefault("fallback", {})["min_switch_reset_seconds"] = 0
     config.setdefault("platform_toolsets", {})["telegram"] = ["terminal", "file", "web", "skills", "vision", "image_gen", "no_mcp"]
-    config.setdefault("agent", {}).update(api_max_retries=1, local_stream_stale_timeout=20, reasoning_effort="low")
+    if use_agy:
+        config.setdefault("agent", {}).update(api_max_retries=1, local_stream_stale_timeout=300, reasoning_effort="xhigh")
+    else:
+        config.setdefault("agent", {}).update(api_max_retries=1, local_stream_stale_timeout=20, reasoning_effort="low")
     for provider in ("openrouter", "custom", "gemini", "groq", "9router", "copilot"):
         config.setdefault("providers", {}).setdefault(provider, {}).update(request_timeout_seconds=20, stale_timeout_seconds=20)
+    if use_agy:
+        config.setdefault("providers", {}).setdefault("antigravity-acp", {}).update(
+            request_timeout_seconds=300, stale_timeout_seconds=300
+        )
     config.setdefault("web", {})["extract_char_limit"] = 6000
     config.setdefault("vision", {}).update(embed_target_bytes=131072, max_calls_per_image=2)
     config.setdefault("compression", {}).update(threshold=0.4, threshold_tokens=24000, protect_last_n=4)
-    config.setdefault("auxiliary", {})["compression"] = {"provider": "custom", "model": PRIMARY_MODEL, "timeout": 20}
+    if use_agy:
+        config.setdefault("auxiliary", {})["compression"] = {
+            "provider": "antigravity-acp", "model": ANTIGRAVITY_AUX_MODEL, "timeout": 120
+        }
+        config.setdefault("auxiliary", {})["title_generation"] = {
+            "provider": "antigravity-acp", "model": ANTIGRAVITY_AUX_MODEL, "timeout": 60
+        }
+    else:
+        config.setdefault("auxiliary", {})["compression"] = {"provider": "custom", "model": PRIMARY_MODEL, "timeout": 20}
 
 
 def configure(home: Path) -> dict:

@@ -204,7 +204,8 @@ def apply_llm_resilience(core: Path, source: Path) -> list[Path]:
     replace_once(init, '    agent._client_kwargs = client_kwargs  # stored for rebuilding after interrupt\n',
                  '    if getattr(agent, "platform", None) == "telegram":\n'
                  '        import httpx\n'
-                 '        client_kwargs.update(timeout=httpx.Timeout(20.0, connect=5.0), max_retries=0)\n'
+                 '        _is_agy_acp = getattr(agent, "provider", None) == "antigravity-acp"\n'
+                 '        client_kwargs.update(timeout=httpx.Timeout(300.0 if _is_agy_acp else 20.0, connect=15.0 if _is_agy_acp else 5.0), max_retries=0)\n'
                  '    agent._client_kwargs = client_kwargs  # stored for rebuilding after interrupt\n')
     cache = core / "gateway/run_agent_cache.py"
     replace_once(cache, '        if not persisted:\n            return\n',
