@@ -96,6 +96,12 @@ class AntigravityACPTests(unittest.TestCase):
             self.assertEqual(config["auxiliary"]["title_generation"]["provider"], "custom")
             self.assertNotIn("synthetic", json.dumps(config))
 
+            with patch.dict("os.environ", {"HERMES_ANTIGRAVITY_ACP_ENABLE": "0"}):
+                configure_llm(config, home)
+            self.assertEqual(config["model"]["provider"], "custom")
+            self.assertEqual(config["model"]["default"], "gemini-3.5-flash-lite")
+            self.assertEqual(config["fallback_providers"][0]["model"], "gemini-3.5-flash")
+
             # Without GOOGLE_API_KEY, auxiliary routes fall back to antigravity-acp low-effort model.
             (home / ".env").write_text("")
             config_no_google = {"model": {"provider": "custom", "default": "gemini-3.5-flash-lite"}}

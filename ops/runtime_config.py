@@ -73,7 +73,10 @@ def _antigravity_acp_ready(config: dict, home: Path) -> bool:
     disabled = (config.get("plugins") or {}).get("disabled") or []
     if "antigravity-acp" in disabled or "antigravity-acp-provider" in disabled:
         return False
-    if os.environ.get("HERMES_ANTIGRAVITY_ACP_ENABLE", "").strip() == "1":
+    enabled = os.environ.get("HERMES_ANTIGRAVITY_ACP_ENABLE", "").strip()
+    if enabled == "0":
+        return False
+    if enabled == "1":
         return True
     return (
         (home.parent / ".cua" / "credentials.json").is_file()

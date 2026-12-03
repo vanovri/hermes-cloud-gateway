@@ -28,6 +28,7 @@ jobs:
         shell: bash
     env:
       TZ: Asia/Jakarta
+      HERMES_ANTIGRAVITY_ACP_ENABLE: ${{ vars.HERMES_ANTIGRAVITY_ACP_ENABLE || '0' }}
     steps:
       - name: Record cycle start
         run: echo "CYCLE_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"

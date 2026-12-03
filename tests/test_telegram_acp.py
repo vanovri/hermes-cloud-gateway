@@ -42,6 +42,14 @@ class TelegramACPTests(unittest.TestCase):
         self.assert_route(exc.exception, "format_error", True)
         transport.assert_not_called()
 
+    def test_credit_warning_sent_as_plain_text_uses_billing_fallback(self):
+        self.relay(ok=True, text="\n\u26a0 Your AI credits balance is too low to continue.\n",
+                   stopReason="end_turn")
+        with self.assertRaises(ConnectionError) as exc:
+            self.client.chat.completions.create(messages=[{"role": "user", "content": "hello"}])
+        self.assertEqual(exc.exception.status_code, 402)
+        self.assert_route(exc.exception, "billing", True)
+
     def test_empty_after_completed_tool_can_continue_from_same_history(self):
         transport = self.relay(ok=True, text="", reasoning="internal only", stopReason="end_turn")
         messages = [{"role": "user", "content": "count rows"},

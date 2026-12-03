@@ -238,6 +238,12 @@ def _check_stop_reason(stop_reason: Any) -> None:
         raise ACPRoutingError("Antigravity ACP cancelled the request.", "incomplete_response", fallback=False)
 
 
+def _check_credit_warning(text: str) -> None:
+    # Current ACP releases emit this diagnostic as a successful text chunk and end the turn.
+    if text.strip().replace("\ufe0f", "") == "\u26a0 Your AI credits balance is too low to continue.":
+        raise ACPRoutingError("Antigravity ACP AI credits exhausted.", "billing", status_code=402)
+
+
 def _contains_inline_image(value: Any) -> bool:
     if isinstance(value, dict):
         if value.get("type") in {"image_url", "input_image", "image"}:
@@ -768,6 +774,7 @@ class AntigravityACPClient:
         response_text, reasoning, raw_usage = self._run_prompt(
             prompt_text, timeout_seconds=_effective_timeout(self._timeout, timeout), model=model
         )
+        _check_credit_warning(response_text)
         tool_calls, cleaned_text = _extract_tool_calls_from_text(response_text)
         if not (tool_calls or (cleaned_text or "").strip()):
             raise ACPRoutingError("Antigravity ACP returned no answer or tool call.", "incomplete_response")
