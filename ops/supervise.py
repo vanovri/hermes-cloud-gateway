@@ -26,6 +26,8 @@ import urllib.request
 
 HERE = Path(__file__).resolve().parent
 LOG_BYTES = 20 * 1024 * 1024
+# gateway.restart.GATEWAY_SERVICE_RESTART_EXIT_CODE in the pinned Hermes core.
+GATEWAY_RESTART_EXIT = 75
 
 
 def event(name, **fields):
@@ -129,7 +131,7 @@ def router_command(home):
 
 class Supervisor:
     def __init__(self, home, *, max_runtime=0, startup_timeout=180, probe_interval=15,
-                 probe_timeout=10, failure_limit=5, shutdown_timeout=60):
+                 probe_timeout=10, failure_limit=5, shutdown_timeout=60, after_turn_timeout=1800):
         self.home = home
         self.max_runtime = max_runtime
         self.startup_timeout = startup_timeout
@@ -137,6 +139,7 @@ class Supervisor:
         self.probe_timeout = probe_timeout
         self.failure_limit = failure_limit
         self.shutdown_timeout = shutdown_timeout
+        self.after_turn_timeout = after_turn_timeout
         self.selector = selectors.DefaultSelector()
         self.children = {}
         self.handlers = {}
@@ -196,6 +199,27 @@ class Supervisor:
                     self.selector.unregister(process.stdout)
                     process.stdout.close()
 
+    def finish_cycle(self):
+        gateway = self.children["gateway"]
+        router = self.children["router"]
+        # Only the leader handles SIGUSR1. Its tools share its process group.
+        gateway.send_signal(signal.SIGUSR1)
+        event("cycle_drain_started", after_turn_seconds=self.after_turn_timeout)
+        deadline = time.monotonic() + self.after_turn_timeout + self.shutdown_timeout
+        while gateway.poll() is None:
+            if router.poll() is not None:
+                event("critical_process_exit", process="router", exit_code=router.returncode)
+                return 1
+            if self.stop_requested or time.monotonic() >= deadline:
+                event("cycle_drain_interrupted")
+                return 1
+            self.drain()
+        if gateway.returncode != GATEWAY_RESTART_EXIT:
+            event("critical_process_exit", process="gateway", exit_code=gateway.returncode)
+            return 1
+        event("cycle_complete")
+        return 0
+
     def cleanup(self):
         notify("STOPPING=1")
         processes = list(self.children.values())
@@ -203,7 +227,9 @@ class Supervisor:
         router = self.children.get("router")
         gateway = self.children.get("gateway")
         for process in processes:
-            if process is not router:
+            if process is gateway:
+                process.terminate()  # Keep running tools alive while the gateway flushes.
+            elif process is not router:
                 signal_group(process, signal.SIGTERM)
         # Let the gateway drain before terminating any of its detached tools.
         deadline = time.monotonic() + self.shutdown_timeout
@@ -265,14 +291,16 @@ class Supervisor:
         while not self.stop_requested:
             self.drain()
             now = time.monotonic()
-            if self.max_runtime and now - started >= self.max_runtime:
-                event("cycle_complete")
-                return 0
             for name in ("router", "gateway"):
                 child = self.children.get(name)
                 if child and child.poll() is not None:
                     event("critical_process_exit", process=name, exit_code=child.returncode)
                     return 1
+            if self.max_runtime and now - started >= self.max_runtime:
+                if ready:
+                    return self.finish_cycle()
+                event("cycle_expired_before_ready")
+                return 1
             if not ready and now - stage_started >= self.startup_timeout:
                 event("startup_timeout", stage=stage)
                 return 1
@@ -285,7 +313,8 @@ class Supervisor:
                 except (ValueError, UnicodeError):
                     last_health = {"reason": "probe_failed_or_timed_out"}
                 if healthy and stage == "router":
-                    self.start("gateway", ["hermes", "gateway", "run"])
+                    environment = {"HERMES_RESTART_AFTER_TURN_TIMEOUT": str(self.after_turn_timeout)} if self.max_runtime else None
+                    self.start("gateway", ["hermes", "gateway", "run"], environment=environment)
                     stage = "gateway"
                     stage_started = now
                     next_probe = now
@@ -331,7 +360,7 @@ class Supervisor:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--home", type=Path, default=Path.home() / ".hermes")
-    parser.add_argument("--max-runtime", type=int, default=0, help="Seconds, 0 means persistent host")
+    parser.add_argument("--max-runtime", type=int, default=0, help="Seconds until the after-turn drain begins, 0 means persistent host")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--router-check", action="store_true")
     parser.add_argument("--expected-pid", type=int)

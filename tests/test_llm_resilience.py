@@ -1,6 +1,8 @@
 import base64
+import errno
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -11,11 +13,36 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ops"))
 from llm_resilience import bounded_outbound, compact_skill_index, fresh_payload_rejection, skip_fallback, RequestBudgetExceeded, unhealthy_legacy_override
-from provider_diagnostics import GROQ_PROBES, red_image, request
+from provider_diagnostics import GROQ_PROBES, probe_copilot, red_image, request
 from runtime_config import configure_llm
 
 
 class LLMResilienceTests(unittest.TestCase):
+    def test_copilot_probe_keeps_result_when_a_late_worker_races_cleanup(self):
+        remove_directory = os.rmdir
+        raced = False
+
+        def race_once(path, *args, **kwargs):
+            nonlocal raced
+            if Path(path).name.startswith("hermes-copilot-probe-") and not raced:
+                raced = True
+                raise OSError(errno.ENOTEMPTY, "late worker wrote to the probe directory")
+            return remove_directory(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as folder:
+            plugin = Path(folder) / "copilot"
+            plugin.mkdir()
+            (plugin / "plugin.yaml").touch()
+            with (
+                patch("tempfile.tempdir", folder),
+                patch("os.rmdir", side_effect=race_once),
+                patch("provider_diagnostics.run_process", return_value=SimpleNamespace(stdout="HERMES_COPILOT_OK")),
+            ):
+                result = probe_copilot("gpt-4.1", "synthetic", plugin)
+
+        self.assertTrue(raced)
+        self.assertTrue(result["success"])
+
     def test_groq_probes_use_supported_inputs(self):
         self.assertEqual(dict(GROQ_PROBES), {"openai/gpt-oss-120b": False, "qwen/qwen3.8-27b": True})
         png = base64.b64decode(red_image().split(",", 1)[1])

@@ -104,7 +104,8 @@ def probe_copilot(model, credential, plugin_dir):
     report = {"provider": "copilot", "model": model}
     if not (plugin_dir / "plugin.yaml").is_file():
         return {**report, "success": False, "error_type": "PluginMissing"}
-    with tempfile.TemporaryDirectory(prefix="hermes-copilot-probe-") as home:
+    # A late CLI worker can race scratch cleanup. Keep the probe result for the report.
+    with tempfile.TemporaryDirectory(prefix="hermes-copilot-probe-", ignore_cleanup_errors=True) as home:
         shutil.copytree(plugin_dir, Path(home) / "plugins" / plugin_dir.name,
                         ignore=shutil.ignore_patterns(".git", "__pycache__"))
         env = {**os.environ, "HERMES_HOME": home, "COPILOT_GITHUB_TOKEN": credential}

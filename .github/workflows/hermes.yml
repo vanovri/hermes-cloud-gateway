@@ -29,6 +29,9 @@ jobs:
     env:
       TZ: Asia/Jakarta
     steps:
+      - name: Record cycle start
+        run: echo "CYCLE_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,7 +80,7 @@ jobs:
 
       - name: Run gateway with active progress supervision
         id: gateway
-        timeout-minutes: 295
+        timeout-minutes: 325
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Keep an authorized smoke request through a legacy cycle's queued redispatch.
@@ -87,7 +90,12 @@ jobs:
           export GITHUB_SHA="$(git rev-parse HEAD)"
           started=$SECONDS
           exit_code=0
-          python3 ops/supervise.py --max-runtime 17400 || exit_code=$?
+          # Usually serve 290 minutes. By job minute 300, reserve 30 minutes for active turns
+          # and the remaining time for native shutdown, snapshot, publication and redispatch.
+          serve_seconds=$((18000 - ($(date +%s) - CYCLE_STARTED_AT)))
+          if ((serve_seconds > 17400)); then serve_seconds=17400; fi
+          if ((serve_seconds <= 0)); then exit 1; fi
+          python3 ops/supervise.py --max-runtime "$serve_seconds" || exit_code=$?
           # Leave short, repeated startup failures to the independent watchdog.
           if [[ "$exit_code" == 1 && "$((SECONDS - started))" -ge 600 ]]; then
             echo 'retry_after_failure=true' >> "$GITHUB_OUTPUT"

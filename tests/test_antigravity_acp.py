@@ -83,11 +83,16 @@ class AntigravityACPTests(unittest.TestCase):
                 ],
             )
             self.assertTrue(all(r["supports_vision"] for r in config["fallback_providers"]))
-            self.assertEqual(config["providers"]["antigravity-acp"]["request_timeout_seconds"], 300)
+            self.assertEqual(config["providers"]["antigravity-acp"]["request_timeout_seconds"], 90)
             self.assertEqual(config["providers"]["custom"]["request_timeout_seconds"], 20)
-            self.assertEqual(config["agent"]["local_stream_stale_timeout"], 300)
+            self.assertEqual(config["agent"]["local_stream_stale_timeout"], 90)
             self.assertEqual(config["auxiliary"]["compression"]["provider"], "custom")
             self.assertEqual(config["auxiliary"]["compression"]["model"], "gemini-3.5-flash-lite")
+            for task in ("compression", "title_generation"):
+                route = config["auxiliary"][task]
+                self.assertEqual(route["base_url"], "https://generativelanguage.googleapis.com/v1beta/openai")
+                self.assertEqual(route["key_env"], "GOOGLE_API_KEY")
+                self.assertEqual([r["provider"] for r in route["fallback_chain"]], ["custom", "copilot", "openrouter"])
             self.assertEqual(config["auxiliary"]["title_generation"]["provider"], "custom")
             self.assertNotIn("synthetic", json.dumps(config))
 
@@ -99,6 +104,11 @@ class AntigravityACPTests(unittest.TestCase):
             self.assertEqual(config_no_google["auxiliary"]["compression"]["provider"], "antigravity-acp")
             self.assertEqual(config_no_google["auxiliary"]["compression"]["model"], "gemini-4-neon-low")
             self.assertEqual(config_no_google["auxiliary"]["title_generation"]["provider"], "antigravity-acp")
+
+            (home / ".env").write_text("OPENROUTER_API_KEY=synthetic\n")
+            configure_llm(config_no_google, home)
+            self.assertEqual(config_no_google["auxiliary"]["compression"]["provider"], "openrouter")
+            self.assertEqual(config_no_google["model"]["provider"], "antigravity-acp")
 
     def test_plugin_resolves_cua_as_external_process_on_cloud_linux_without_agy_exe(self):
         mod, _, _ = _load_antigravity_plugin()
@@ -155,7 +165,7 @@ class AntigravityACPTests(unittest.TestCase):
         self.assertEqual(comp.choices[0].message.content, "RELAY_XHIGH_OK")
         self.assertEqual(comp.usage.total_tokens, 130)
         self.assertEqual(seen["payload"]["model"], "gemini-4-neon-xhigh")
-        self.assertGreaterEqual(seen["payload"]["timeout"], 300.0)
+        self.assertEqual(seen["payload"]["timeout"], 20.0)
         self.assertIn("--gz-b64", seen["cmd"])
 
     def test_plugin_fails_over_on_inline_image_or_offline_laptop(self):

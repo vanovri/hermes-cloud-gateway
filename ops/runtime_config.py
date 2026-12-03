@@ -22,6 +22,7 @@ ANTIGRAVITY_PLUGIN = Path("plugins/model-providers/antigravity-acp")
 ANTIGRAVITY_BASE_URL = "acp://antigravity"
 ANTIGRAVITY_PRIMARY_MODEL = "gemini-4-neon-xhigh"
 ANTIGRAVITY_AUX_MODEL = "gemini-4-neon-low"
+ANTIGRAVITY_TIMEOUT = 90
 ANTIGRAVITY_LOCAL_EXE = Path("/mnt/c/Users/ardhy/AppData/Local/agy/bin/agy.exe")
 JOB_TEMPLATES = {
     "ee5cdd1455a1": ("ENVIID weekly brief", "0 9 * * 1", "Rangkum perkembangan mingguan biochar, carbon removal, peluang dan langkah praktis yang relevan untuk ENVIID tongkol jagung Lampung. Gunakan sumber resmi dan tanggal akses. Jangan mengarang revenue, pelanggan, produksi, sertifikasi, pendanaan, atau hasil aplikasi ENVIID."),
@@ -136,29 +137,30 @@ def configure_llm(config: dict, home: Path) -> None:
     config.setdefault("fallback", {})["min_switch_reset_seconds"] = 0
     config.setdefault("platform_toolsets", {})["telegram"] = ["terminal", "file", "web", "skills", "vision", "image_gen", "no_mcp"]
     if use_agy:
-        config.setdefault("agent", {}).update(api_max_retries=1, local_stream_stale_timeout=300, reasoning_effort="xhigh")
+        config.setdefault("agent", {}).update(api_max_retries=1, local_stream_stale_timeout=ANTIGRAVITY_TIMEOUT, reasoning_effort="xhigh")
     else:
         config.setdefault("agent", {}).update(api_max_retries=1, local_stream_stale_timeout=20, reasoning_effort="low")
     for provider in ("openrouter", "custom", "gemini", "groq", "9router", "copilot"):
         config.setdefault("providers", {}).setdefault(provider, {}).update(request_timeout_seconds=20, stale_timeout_seconds=20)
     if use_agy:
         config.setdefault("providers", {}).setdefault("antigravity-acp", {}).update(
-            request_timeout_seconds=300, stale_timeout_seconds=300
+            request_timeout_seconds=ANTIGRAVITY_TIMEOUT, stale_timeout_seconds=ANTIGRAVITY_TIMEOUT
         )
     config.setdefault("web", {})["extract_char_limit"] = 6000
     config.setdefault("vision", {}).update(embed_target_bytes=131072, max_calls_per_image=2)
     config.setdefault("compression", {}).update(threshold=0.4, threshold_tokens=24000, protect_last_n=4)
-    if use_agy and not env.get("GOOGLE_API_KEY"):
-        config.setdefault("auxiliary", {})["compression"] = {
-            "provider": "antigravity-acp", "model": ANTIGRAVITY_AUX_MODEL, "timeout": 120
-        }
-        config.setdefault("auxiliary", {})["title_generation"] = {
-            "provider": "antigravity-acp", "model": ANTIGRAVITY_AUX_MODEL, "timeout": 120
-        }
+    if env.get("GOOGLE_API_KEY"):
+        auxiliary_primary = {"provider": "custom", "model": PRIMARY_MODEL, "base_url": GOOGLE_BASE_URL,
+                             "key_env": "GOOGLE_API_KEY", "api_mode": "chat_completions"}
+        auxiliary_fallbacks = [route for route in fallbacks if route["model"] != PRIMARY_MODEL]
+    elif fallbacks:
+        auxiliary_primary, *auxiliary_fallbacks = fallbacks
     else:
-        config.setdefault("auxiliary", {})["compression"] = {"provider": "custom", "model": PRIMARY_MODEL, "timeout": 20}
-        if env.get("GOOGLE_API_KEY"):
-            config.setdefault("auxiliary", {})["title_generation"] = {"provider": "custom", "model": PRIMARY_MODEL, "timeout": 20}
+        auxiliary_primary = {"provider": "antigravity-acp", "model": ANTIGRAVITY_AUX_MODEL}
+        auxiliary_fallbacks = []
+    auxiliary = config.setdefault("auxiliary", {})
+    for task in ("compression", "title_generation"):
+        auxiliary[task] = {**auxiliary_primary, "timeout": 20, "fallback_chain": auxiliary_fallbacks}
 
 
 def configure(home: Path) -> dict:

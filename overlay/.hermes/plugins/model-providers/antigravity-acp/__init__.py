@@ -17,6 +17,7 @@ import contextlib
 import gzip
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -45,8 +46,7 @@ DEFAULT_FALLBACK_CWD_WIN = r"C:\Users\ardhy"
 DEFAULT_RELAY_TARGET = "relay:93329d6adee2e404fe3b7f11a51ce178"
 DEFAULT_REMOTE_ONESHOT = "/home/ardhya/.hermes/bin/agy-acp-oneshot"
 RESULT_MARKER = "__AGY_ACP_RESULT__:"
-_DEFAULT_TIMEOUT_SECONDS = 300.0
-_MIN_REASONING_TIMEOUT_SECONDS = 300.0
+_DEFAULT_TIMEOUT_SECONDS = 90.0
 
 _MODEL_ALIASES: dict[str, str] = {
     "gemini-4-neon-extra-high": "gemini-4-neon-xhigh",
@@ -201,16 +201,41 @@ def _to_agy_cwd(cwd: str, command: str) -> str:
     return DEFAULT_FALLBACK_CWD_WIN
 
 
-def _effective_timeout(timeout: Any, model: str | None = None) -> float:
-    if isinstance(timeout, (int, float)):
-        base = float(timeout)
-    else:
-        candidates = [getattr(timeout, attr, None) for attr in ("read", "write", "connect", "pool", "timeout")]
-        base = max((float(v) for v in candidates if isinstance(v, (int, float))), default=_DEFAULT_TIMEOUT_SECONDS)
-    m = str(model or DEFAULT_AGY_MODEL).lower()
-    if any(tag in m for tag in ("xhigh", "high", "extra")):
-        return max(base, _MIN_REASONING_TIMEOUT_SECONDS)
-    return max(base, 60.0)
+def _effective_timeout(budget: float, timeout: Any) -> float:
+    requested = timeout if isinstance(timeout, (int, float)) else getattr(timeout, "read", None)
+    if isinstance(requested, (int, float)) and math.isfinite(requested) and requested > 0:
+        return min(budget, float(requested))
+    return budget
+
+
+class ACPRoutingError(ConnectionError):
+    def __init__(self, message: str, reason: str, *, fallback: bool = True, status_code: int | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.fallback = fallback
+        self.status_code = status_code
+
+
+def _classify_acp_error(error: BaseException, **_: Any) -> dict[str, Any] | None:
+    if isinstance(error, ACPRoutingError):
+        return {"reason": error.reason, "retryable": False, "should_fallback": error.fallback}
+    if isinstance(error, (ConnectionError, TimeoutError)):
+        return {"reason": "timeout" if isinstance(error, TimeoutError) else "upstream_blocked",
+                "retryable": False, "should_fallback": True}
+    return None
+
+
+def _acp_error(message: str) -> ConnectionError:
+    if re.search(r"\bauthentication required\b|\bnot authenticated\b|\blogin required\b", message, re.I):
+        return ACPRoutingError("Antigravity ACP authentication required.", "auth", status_code=401)
+    return ConnectionError(message)
+
+
+def _check_stop_reason(stop_reason: Any) -> None:
+    if stop_reason == "refusal":
+        raise ACPRoutingError("Antigravity ACP declined the request.", "content_policy_blocked", fallback=False)
+    if stop_reason in ("cancelled", "canceled"):
+        raise ACPRoutingError("Antigravity ACP cancelled the request.", "incomplete_response", fallback=False)
 
 
 def _contains_inline_image(value: Any) -> bool:
@@ -433,6 +458,7 @@ class AntigravityACPClient:
         args: list[str] | None = None,
         relay_target: str | None = None,
         remote_oneshot: str | None = None,
+        timeout: Any = None,
         **_: Any,
     ):
         self.api_key = api_key or "antigravity-acp"
@@ -442,6 +468,7 @@ class AntigravityACPClient:
         self._acp_args = list(acp_args or args or _resolve_args())
         self._relay_target = relay_target or _resolve_relay_target()
         self._remote_oneshot = remote_oneshot or _resolve_remote_oneshot()
+        self._timeout = _effective_timeout(_DEFAULT_TIMEOUT_SECONDS, timeout)
         try:
             from agent.runtime_cwd import resolve_agent_cwd
 
@@ -520,7 +547,7 @@ class AntigravityACPClient:
                 encoding="utf-8",
                 errors="replace",
                 capture_output=True,
-                timeout=float(timeout_seconds) + 20.0,
+                timeout=timeout_seconds,
                 env=env,
                 check=False,
             )
@@ -534,7 +561,7 @@ class AntigravityACPClient:
         parsed = _extract_marker_json(res.stdout or "")
         if parsed is None:
             detail = (res.stderr or res.stdout or "").strip()[-400:]
-            raise ConnectionError(
+            raise _acp_error(
                 f"Antigravity ACP Cua relay returned no result (exit={res.returncode}): {detail}"
             )
         if not parsed.get("ok"):
@@ -542,8 +569,9 @@ class AntigravityACPClient:
             err_type = str(parsed.get("error_type") or "")
             if err_type == "TimeoutError":
                 raise TimeoutError(err_msg)
-            raise ConnectionError(f"Antigravity ACP laptop relay error: {err_msg}")
+            raise _acp_error(f"Antigravity ACP laptop relay error: {err_msg}")
 
+        _check_stop_reason(parsed.get("stopReason"))
         usage = parsed.get("usage")
         return (
             str(parsed.get("text") or ""),
@@ -624,7 +652,7 @@ class AntigravityACPClient:
                     continue
                 if "error" in msg:
                     err = msg.get("error") or {}
-                    raise ConnectionError(f"Antigravity ACP {method} failed: {err.get('message') or err}")
+                    raise _acp_error(f"Antigravity ACP {method} failed: {err.get('message') or err}")
                 return msg.get("result")
             if proc.poll() is not None:
                 stderr_pump.join(timeout=1.0)
@@ -710,7 +738,8 @@ class AntigravityACPClient:
                 text_parts=text_parts,
                 reasoning_parts=reasoning_parts,
             ) or {}
-            usage = result.get("usage") if isinstance(result, dict) else {}
+            _check_stop_reason(result.get("stopReason"))
+            usage = result.get("usage")
             return "".join(text_parts), "".join(reasoning_parts), usage if isinstance(usage, dict) else {}
 
     def _create_chat_completion(
@@ -731,15 +760,17 @@ class AntigravityACPClient:
 
         msg_list = messages or []
         if _contains_inline_image(msg_list):
-            raise ConnectionError(
-                "Antigravity ACP text bridge does not support inline images; failing over to vision route."
+            raise ACPRoutingError(
+                "Antigravity ACP text bridge does not support inline images.", "format_error"
             )
 
         prompt_text = _format_messages_as_prompt(msg_list, model=model, tools=tools, tool_choice=tool_choice)
         response_text, reasoning, raw_usage = self._run_prompt(
-            prompt_text, timeout_seconds=_effective_timeout(timeout, model), model=model
+            prompt_text, timeout_seconds=_effective_timeout(self._timeout, timeout), model=model
         )
         tool_calls, cleaned_text = _extract_tool_calls_from_text(response_text)
+        if not (tool_calls or (cleaned_text or "").strip()):
+            raise ACPRoutingError("Antigravity ACP returned no answer or tool call.", "incomplete_response")
         message = SimpleNamespace(
             content=cleaned_text,
             tool_calls=tool_calls,
@@ -803,6 +834,7 @@ antigravity_acp = AntigravityACPProfile(
     env_vars=(),
     base_url=ACP_MARKER_BASE_URL,
     auth_type="external_process",
+    classify_api_error=_classify_acp_error,
     supports_health_check=False,
     supports_model_listing=True,
     process_command=_default_process_command(),
