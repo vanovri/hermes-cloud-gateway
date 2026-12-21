@@ -39,13 +39,17 @@ class OutputValidationTests(unittest.TestCase):
         self.scripts.mkdir(parents=True)
         (self.scripts / "validate.py").write_text("pass\n")
 
-    def test_validator_cannot_escape_profile_scripts(self):
+    def test_validator_must_be_a_python_file_inside_profile_scripts(self):
+        # The first two files exist, so only the folder check and the suffix check can reject them.
+        (self.home / "outside.py").write_text("pass\n")
+        (self.scripts / "validate.sh").write_text("true\n")
         builder = Mock(return_value={})
         with patch.dict(sys.modules, environment_modules(builder)), \
                 patch.object(output_validation, "get_hermes_home", return_value=self.home), \
                 patch.object(output_validation.subprocess, "run") as run:
-            with self.assertRaisesRegex(ValueError, "inside profile scripts"):
-                output_validation.prepare_output({"output_validator": "../outside.py"}, "result")
+            for validator in ("../outside.py", "validate.sh", "missing.py"):
+                with self.subTest(validator=validator), self.assertRaisesRegex(ValueError, "inside profile scripts"):
+                    output_validation.prepare_output({"output_validator": validator}, "result")
         run.assert_not_called()
 
     def test_prepare_is_cached_and_commit_uses_prepared_output(self):
@@ -63,7 +67,9 @@ class OutputValidationTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-1], "commit")
         self.assertEqual(run.call_args.kwargs["input"], "prepared")
         self.assertEqual(run.call_args.kwargs["env"]["HERMES_HOME"], str(self.home))
+        self.assertEqual(run.call_args.kwargs["timeout"], 75)
         self.assertEqual(builder.call_count, 2)
+        builder.assert_called_with(strip_launch_profile=True)
 
     def test_failed_or_empty_validator_output_is_rejected(self):
         builder = Mock(return_value={})
